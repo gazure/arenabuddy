@@ -135,7 +135,7 @@ pub enum ParseOutput {
 /// Unknown valid JSON objects return `NoEvent`.
 pub fn parse(event: &str) -> Result<ParseOutput> {
     let value: serde_json::Value = serde_json::from_str(event)?;
-    if value.get("clientToMatchServiceMessage").is_some() {
+    if value.get("clientToMatchServiceMessageType").is_some() {
         Ok(ParseOutput::ClientMessage(serde_json::from_value(value)?))
     } else if value.get("matchGameRoomStateChangedEvent").is_some() {
         Ok(ParseOutput::MGRSCMessage(serde_json::from_value(value)?))
