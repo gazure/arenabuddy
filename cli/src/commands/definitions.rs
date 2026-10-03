@@ -32,6 +32,9 @@ pub enum Commands {
     },
 
     /// Scrape card data from the local MTGA database and enrich with Scryfall
+    ///
+    /// Retries temporary Scryfall failures until completion. To continue after
+    /// an interruption, use --resume.
     Scrape {
         #[arg(long, help = "Path to MTGA installation directory")]
         mtga_path: Option<PathBuf>,
