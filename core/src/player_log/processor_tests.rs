@@ -186,13 +186,66 @@ async fn malformed_and_invalid_utf8_frames_do_not_hide_the_next_valid_event() {
 #[test]
 fn dispatch_uses_top_level_fields_not_text_inside_strings_or_nested_objects() {
     for input in [
-        r#"{"text":"clientToMatchServiceMessage greToClientEvent matchGameRoomStateChangedEvent"}"#,
+        r#"{"text":"clientToMatchServiceMessageType greToClientEvent matchGameRoomStateChangedEvent"}"#,
+        r#"{"nested":{"clientToMatchServiceMessageType":"ClientToMatchServiceMessageType_ClientToGREMessage"}}"#,
         r#"{"nested":{"greToClientEvent":{}}}"#,
     ] {
         assert!(matches!(parse(input).expect("unknown event"), ParseOutput::NoEvent));
     }
     assert!(parse(r#"{"greToClientEvent":null}"#).is_err());
+    assert!(parse(r#"{"clientToMatchServiceMessageType":null}"#).is_err());
     assert!(parse("not json").is_err());
+}
+
+#[tokio::test]
+async fn outgoing_mulligan_decisions_reach_the_replay() {
+    use std::fmt::Write;
+
+    use crate::{
+        events::{Event, client::ClientMessage},
+        player_log::replay::MatchReplayBuilder,
+    };
+
+    let dir = tempfile::tempdir().expect("directory");
+    let path = dir.path().join("Player.log");
+    let mut log = String::new();
+    for decision in ["MulliganOption_Mulligan", "MulliganOption_AcceptHand"] {
+        log.push_str("[UnityCrossThreadLogger]to Match: ClientToGremessage\n");
+        write!(
+            log,
+            r#"{{
+  "requestId": 6,
+  "clientToMatchServiceMessageType": "ClientToMatchServiceMessageType_ClientToGREMessage",
+  "timestamp": "639265957854083440",
+  "payload": {{
+    "type": "ClientMessageType_MulliganResp",
+    "gameStateId": 2,
+    "respId": 9,
+    "mulliganResp": {{ "decision": "{decision}" }}
+  }}
+}}
+"#
+        )
+        .expect("format log");
+    }
+    fs::write(&path, log).await.expect("write");
+    let mut processor = PlayerLogProcessor::try_new(&path).await.expect("processor");
+    let mut replay = MatchReplayBuilder::new();
+    for expected in [
+        crate::events::client::MulliganOption::Mulligan,
+        crate::events::client::MulliganOption::AcceptHand,
+    ] {
+        let event = processor.get_next_event().await.expect("client event");
+        replay.ingest(event).await.expect("ingest");
+        let Some(Event::Client(message)) = replay.client_server_messages.last() else {
+            panic!("outgoing client message must be retained in the replay");
+        };
+        let ClientMessage::MulliganResp(response) = &message.payload else {
+            panic!("expected mulligan response");
+        };
+        assert_eq!(response.mulligan_resp.decision, expected);
+    }
+    assert_eq!(replay.client_server_messages.len(), 2);
 }
 
 #[tokio::test]
