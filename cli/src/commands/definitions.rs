@@ -53,6 +53,24 @@ pub enum Commands {
         resume: bool,
     },
 
+    /// Check a scraped card database against the one it replaces
+    ///
+    /// Fails if any baseline card is missing, an arena ID is duplicated, or a
+    /// required set has no cards. Also lists MTGA cards still missing.
+    VerifyCards {
+        #[arg(long, help = "Card database before the scrape")]
+        baseline: PathBuf,
+
+        #[arg(long, help = "Card database after the scrape")]
+        candidate: PathBuf,
+
+        #[arg(long, help = "Path to MTGA installation directory")]
+        mtga_path: Option<PathBuf>,
+
+        #[arg(long = "require-set", help = "MTGA set code that must have cards (repeatable)")]
+        require_set: Vec<String>,
+    },
+
     /// Start an interactive REPL for card searches, analytics, and file info
     Repl {
         #[arg(short, long, help = "Database of cards to reference")]

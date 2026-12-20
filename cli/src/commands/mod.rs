@@ -8,5 +8,6 @@ pub mod repl;
 pub mod scrape;
 pub mod scryfall;
 pub mod semantic_search;
+pub mod verify_cards;
 
 pub use definitions::{Commands, DeckCommands};

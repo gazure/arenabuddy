@@ -53,6 +53,15 @@ pub async fn run() -> Result<()> {
             commands::scrape::execute(mtga_path.as_ref(), scryfall_host, output, *resume).await?;
         }
 
+        Commands::VerifyCards {
+            baseline,
+            candidate,
+            mtga_path,
+            require_set,
+        } => {
+            commands::verify_cards::execute(baseline, candidate, mtga_path.as_ref(), require_set)?;
+        }
+
         Commands::Repl { cards_db } => {
             commands::repl::execute(cards_db).await?;
         }
