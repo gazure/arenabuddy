@@ -7,11 +7,10 @@ use std::{
 
 use arenabuddy_core::models::{Card, CardCollection};
 use prost::Message;
-use reqwest::StatusCode;
 use rusqlite::Connection;
 use tracing::{debug, error, info, warn};
 
-use super::scryfall::{USER_AGENT, send_with_retry};
+use super::scryfall::{USER_AGENT, fetch_json_with_retry};
 use crate::{Error, Result};
 
 const SCRYFALL_RATE_LIMIT_MS: u64 = 150;
@@ -135,8 +134,7 @@ fn extract_mtga_cards(db_path: &Path) -> Result<Vec<MtgaCard>> {
             l.Loc as name
         FROM Cards c
         JOIN Localizations_enUS l ON c.TitleId = l.LocId
-        WHERE c.IsPrimaryCard = 1
-          AND c.IsToken = 0
+        WHERE c.IsToken = 0
           AND l.Formatted = (
               SELECT MIN(Formatted)
               FROM Localizations_enUS
@@ -172,8 +170,9 @@ fn get_basic_land_fallback_id(card_name: &str) -> Option<i64> {
 ///
 /// `existing` seeds the result; any MTGA card whose arena ID is already
 /// present is not fetched again. The collection is written to `output` after
-/// each set. A set that keeps failing after retries is skipped and reported
-/// at the end so one bad set does not lose the rest of the scrape.
+/// each set. Temporary request failures are retried until they succeed.
+/// A set with a permanent error is skipped and reported at the end so one
+/// bad set does not lose the rest of the scrape.
 async fn enrich_with_scryfall(
     mtga_cards: Vec<MtgaCard>,
     scryfall_host: &str,
@@ -248,7 +247,7 @@ async fn enrich_with_scryfall(
                 HashMap::new()
             }
             Err(err) => {
-                error!("Set '{}' failed, will need a --resume run: {}", set_code, err);
+                error!("Set '{}' failed with a non-retryable error: {}", set_code, err);
                 failed_sets.push(set_code);
                 continue;
             }
@@ -341,7 +340,7 @@ async fn enrich_with_scryfall(
                     Ok(json) => json,
                     Err(err) => {
                         error!(
-                            "Card '{}' ({}/{}) failed, will need a --resume run: {}",
+                            "Card '{}' ({}/{}) failed with a non-retryable error: {}",
                             mtga_card.name, set_code, mtga_card.collector_number, err
                         );
                         failed_cards.push(mtga_card);
@@ -408,14 +407,12 @@ async fn enrich_with_scryfall(
     Ok(cards)
 }
 
-// Exact face names also identify the primary face of a multifaced card.
+// Arena assigns separate IDs to secondary faces of multifaced cards.
 fn matches_card_name(json: &serde_json::Value, name: &str) -> bool {
     json["name"].as_str() == Some(name)
         || json["card_faces"]
             .as_array()
-            .and_then(|faces| faces.first())
-            .and_then(|face| face["name"].as_str())
-            == Some(name)
+            .is_some_and(|faces| faces.iter().any(|face| face["name"].as_str() == Some(name)))
 }
 
 async fn resolve_without_collector_number(
@@ -441,20 +438,14 @@ async fn resolve_without_collector_number(
         Some(json)
     } else {
         tokio::time::sleep(Duration::from_millis(SCRYFALL_RATE_LIMIT_MS)).await;
-        let response = send_with_retry(
+        let json = fetch_json_with_retry(
             client
                 .get(format!("{scryfall_host}/cards/named"))
                 .query(&[("exact", mtga_card.name.as_str())]),
         )
         .await?;
-        if response.status() == StatusCode::NOT_FOUND {
-            None
-        } else {
-            response.error_for_status_ref()?;
-            let json: serde_json::Value = response.json().await?;
-            // Reject normalization to a different card, including a rebalanced version.
-            matches_card_name(&json, &mtga_card.name).then_some(json)
-        }
+        // Reject normalization to a different card, including a rebalanced version.
+        json.filter(|json| matches_card_name(json, &mtga_card.name))
     };
 
     if let Some(json) = &json {
@@ -549,23 +540,7 @@ async fn fetch_scryfall_card_by_arena_id(
 
     debug!("Fetching from Scryfall by Arena ID: {}", url);
 
-    let response = send_with_retry(client.get(&url)).await?;
-
-    match response.status() {
-        StatusCode::OK => {
-            let json = response.json().await?;
-            Ok(Some(json))
-        }
-        StatusCode::NOT_FOUND => {
-            debug!("Card not found by Arena ID: {}", arena_id);
-            Ok(None)
-        }
-        status => {
-            warn!("Unexpected status {} for Arena ID {}", status, arena_id);
-            response.error_for_status_ref()?;
-            Ok(None)
-        }
-    }
+    Ok(fetch_json_with_retry(client.get(&url)).await?)
 }
 
 /// Load the cards from an existing protobuf output file, if it exists
@@ -634,7 +609,7 @@ mod tests {
                 assert!(request.starts_with(&format!("GET {path} ")), "{request}");
                 let body = body.to_string();
                 let response = format!(
-                    "HTTP/1.1 {status} Test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    "HTTP/1.1 {status} Test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nRetry-After: 0\r\nConnection: close\r\n\r\n{body}",
                     body.len()
                 );
                 socket.write_all(response.as_bytes()).await.unwrap();
@@ -654,6 +629,123 @@ mod tests {
 
     fn printing(name: &str, set: &str, number: &str) -> Value {
         json!({"name": name, "set": set, "collector_number": number, "lang": "en"})
+    }
+
+    #[tokio::test]
+    async fn extracts_secondary_faces_and_alternate_printings_and_recovers_them_on_resume() {
+        let db_path = std::env::temp_dir().join(format!("arenabuddy-scrape-faces-{}.sqlite", std::process::id()));
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE Cards (
+                GrpId INTEGER, ExpansionCode TEXT, CollectorNumber TEXT,
+                TitleId INTEGER, IsPrimaryCard INTEGER, IsToken INTEGER
+            );
+            CREATE TABLE Localizations_enUS (LocId INTEGER, Formatted INTEGER, Loc TEXT);
+            INSERT INTO Cards VALUES
+                (95758, 'TDM', '232', 1, 1, 0),
+                (95759, 'TDM', '232', 2, 0, 0),
+                (100001, 'TDM', '0', 2, 0, 0),
+                (100002, 'TDM', '332', 1, 0, 0),
+                (100003, 'TDM', '1', 3, 0, 1);
+            INSERT INTO Localizations_enUS VALUES
+                (1, 0, 'Twinmaw Stormbrood'),
+                (1, 1, 'Twinmaw Stormbrood'),
+                (2, 1, 'Charring Bite'),
+                (3, 0, 'Dragon Token');",
+        )
+        .unwrap();
+        drop(conn);
+        let mtga_cards = extract_mtga_cards(&db_path).unwrap();
+        std::fs::remove_file(db_path).unwrap();
+        assert_eq!(
+            mtga_cards.iter().map(|card| card.grp_id).collect::<Vec<_>>(),
+            vec![95_758, 95_759, 100_001, 100_002]
+        );
+        assert_eq!(mtga_cards[1].name, "Charring Bite");
+
+        let mut stormbrood = printing("Twinmaw Stormbrood // Charring Bite", "tdm", "232");
+        stormbrood["arena_id"] = json!(95_758);
+        stormbrood["card_faces"] = json!([
+            {"name": "Twinmaw Stormbrood", "type_line": "Creature — Dragon", "mana_cost": "{4}{W}{W}"},
+            {"name": "Charring Bite", "type_line": "Sorcery — Omen", "mana_cost": "{1}{R}"}
+        ]);
+        let mut alternate = stormbrood.clone();
+        alternate["collector_number"] = json!("332");
+        let (host, server) = mock_scryfall(vec![
+            (
+                "/cards/search?include_variations=true&order=set&q=e%3ATDM&unique=cards",
+                200,
+                json!({"data": [stormbrood.clone(), alternate]}),
+            ),
+            ("/cards/arena/100001", 404, json!({})),
+        ])
+        .await;
+        let output = std::env::temp_dir().join(format!("arenabuddy-scrape-faces-{}.pb", std::process::id()));
+        let primary = Card::from_json(&stormbrood);
+        save_card_collection(std::slice::from_ref(&primary), &output)
+            .await
+            .unwrap();
+        let cards = enrich_with_scryfall(mtga_cards, &host, &output, load_card_collection(&output).await.unwrap())
+            .await
+            .unwrap();
+        server.await.unwrap();
+        assert_eq!(cards.len(), 4);
+        assert_eq!(cards[0], primary);
+        let mut secondary = primary.clone();
+        secondary.id = 95_759;
+        assert_eq!(cards[1], secondary);
+        secondary.id = 100_001;
+        assert_eq!(cards[2], secondary);
+        assert_eq!(cards[3].id, 100_002);
+        assert_eq!(cards[3].collector_number, "332");
+        assert_eq!(load_card_collection(&output).await.unwrap(), cards);
+        tokio::fs::remove_file(output).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn completes_after_prolonged_outage_and_retries_card_fallbacks() {
+        let search = "/cards/search?include_variations=true&order=set&q=e%3AANA&unique=cards";
+        let mut responses: Vec<_> = (0..9)
+            .map(|attempt| (search, if attempt % 2 == 0 { 503 } else { 429 }, json!({})))
+            .collect();
+        responses.extend([
+            (search, 200, json!({"data": [printing("Set Card", "ana", "1")]})),
+            ("/cards/arena/2", 503, json!({})),
+            ("/cards/arena/2", 200, printing("Arena Card", "ana", "2")),
+            ("/cards/arena/3", 404, json!({})),
+            ("/cards/named?exact=Named+Card", 429, json!({})),
+            ("/cards/named?exact=Named+Card", 200, printing("Named Card", "spg", "3")),
+        ]);
+        let (host, server) = mock_scryfall(responses).await;
+        let output = std::env::temp_dir().join(format!("arenabuddy-scrape-retry-{}.pb", std::process::id()));
+        let existing = vec![Card::new(4, "ANA", "Existing Card")];
+        save_card_collection(&existing, &output).await.unwrap();
+        let mut set_card = mtga(1, "ANA", "Set Card");
+        set_card.collector_number = "1".into();
+        let mut arena_card = mtga(2, "ANA", "Arena Card");
+        arena_card.collector_number = "2".into();
+
+        let cards = tokio::time::timeout(
+            Duration::from_secs(10),
+            enrich_with_scryfall(
+                vec![
+                    set_card,
+                    arena_card,
+                    mtga(3, "ANA", "Named Card"),
+                    mtga(4, "ANA", "Existing Card"),
+                ],
+                &host,
+                &output,
+                load_card_collection(&output).await.unwrap(),
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        server.await.unwrap();
+        assert_eq!(cards.iter().map(|card| card.id).collect::<Vec<_>>(), vec![4, 1, 2, 3]);
+        assert_eq!(load_card_collection(&output).await.unwrap(), cards);
+        tokio::fs::remove_file(output).await.unwrap();
     }
 
     #[tokio::test]
@@ -794,11 +886,11 @@ mod tests {
     }
 
     #[test]
-    fn matches_only_full_name_or_primary_face() {
+    fn matches_full_name_or_any_face() {
         let card = json!({"name": "Front // Back", "card_faces": [{"name": "Front"}, {"name": "Back"}]});
         assert!(matches_card_name(&card, "Front"));
         assert!(matches_card_name(&card, "Front // Back"));
-        assert!(!matches_card_name(&card, "Back"));
+        assert!(matches_card_name(&card, "Back"));
         assert!(!matches_card_name(&card, "A-Front"));
     }
 }
