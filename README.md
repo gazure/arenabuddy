@@ -29,6 +29,13 @@ To get started with the ArenaBuddy development environment, follow these steps:
    # Optionally specify a custom MTGA install path
    cargo run -p arenabuddy_cli -- scrape --mtga-path /path/to/MTGA/.../Raw --output ./cards.pb
 
+   # Refresh core/data/cards-full.pb for a new set without losing cards.
+   # Scrapes into a copy with --resume, verifies it, and only then replaces the file.
+   scripts/rescrape-cards.sh --require-set TRK
+
+   # Compare two card databases (lost cards, duplicates, MTGA coverage)
+   cargo run -p arenabuddy_cli -- verify-cards --baseline old.pb --candidate new.pb --require-set TRK
+
    # Parse MTGA log files
    cargo run -p arenabuddy_cli -- parse --player-log /path/to/Player.log
 

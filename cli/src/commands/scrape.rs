@@ -2,7 +2,7 @@
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 use arenabuddy_core::models::{Card, CardCollection};
@@ -31,11 +31,11 @@ const BASIC_LAND_FALLBACK_IDS: &[(&str, i64)] = &[
 
 /// Represents a card from MTGA database
 #[derive(Debug)]
-struct MtgaCard {
-    grp_id: i64,
-    expansion_code: String,
-    collector_number: String,
-    name: String,
+pub(crate) struct MtgaCard {
+    pub(crate) grp_id: i64,
+    pub(crate) expansion_code: String,
+    pub(crate) collector_number: String,
+    pub(crate) name: String,
 }
 
 /// Execute the `Scrape` command
@@ -65,7 +65,7 @@ pub async fn execute(mtga_path: Option<&PathBuf>, scryfall_host: &str, output: &
 }
 
 /// Find the MTGA database file
-fn find_mtga_database(mtga_path: Option<&PathBuf>) -> Result<PathBuf> {
+pub(crate) fn find_mtga_database(mtga_path: Option<&PathBuf>) -> Result<PathBuf> {
     let search_dir = if let Some(path) = mtga_path {
         path.clone()
     } else {
@@ -103,27 +103,45 @@ fn find_mtga_database(mtga_path: Option<&PathBuf>) -> Result<PathBuf> {
         return Err(Error::MtgaDatabaseNotFound(search_dir.display().to_string()));
     }
 
-    // Find Raw_CardDatabase_*.mtga file
-    let entries = std::fs::read_dir(&search_dir)?;
-    for entry in entries {
+    // Find Raw_CardDatabase_*.mtga files. MTGA can leave an older database
+    // next to the current one after an update, so pick the newest file.
+    let mut candidates = Vec::new();
+    for entry in std::fs::read_dir(&search_dir)? {
         let entry = entry?;
         let path = entry.path();
         if let Some(name) = path.file_name().and_then(|n| n.to_str())
             && name.starts_with("Raw_CardDatabase_")
             && path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("mtga"))
         {
-            return Ok(path);
+            let modified = entry.metadata()?.modified()?;
+            candidates.push((modified, path));
         }
     }
 
-    Err(Error::MtgaDatabaseNotFound(format!(
-        "No Raw_CardDatabase_*.mtga file found in {}",
-        search_dir.display()
-    )))
+    newest_database(candidates).ok_or_else(|| {
+        Error::MtgaDatabaseNotFound(format!(
+            "No Raw_CardDatabase_*.mtga file found in {}",
+            search_dir.display()
+        ))
+    })
+}
+
+/// Pick the most recently modified database, warning when there is a choice
+fn newest_database(mut candidates: Vec<(SystemTime, PathBuf)>) -> Option<PathBuf> {
+    candidates.sort();
+    let (_, newest) = candidates.pop()?;
+    if !candidates.is_empty() {
+        warn!(
+            "Found {} MTGA card databases; using the newest: {}",
+            candidates.len() + 1,
+            newest.display()
+        );
+    }
+    Some(newest)
 }
 
 /// Extract cards from MTGA `SQLite` database
-fn extract_mtga_cards(db_path: &Path) -> Result<Vec<MtgaCard>> {
+pub(crate) fn extract_mtga_cards(db_path: &Path) -> Result<Vec<MtgaCard>> {
     let conn = Connection::open(db_path)?;
 
     let query = r"
@@ -883,6 +901,18 @@ mod tests {
         assert_eq!(cards[0].id, 1);
         assert_eq!(cards[0].set, "spg");
         tokio::fs::remove_file(output).await.unwrap();
+    }
+
+    #[test]
+    fn picks_newest_mtga_database() {
+        let old = SystemTime::UNIX_EPOCH + Duration::from_secs(100);
+        let new = SystemTime::UNIX_EPOCH + Duration::from_secs(200);
+        let picked = newest_database(vec![
+            (new, PathBuf::from("Raw_CardDatabase_new.mtga")),
+            (old, PathBuf::from("Raw_CardDatabase_old.mtga")),
+        ]);
+        assert_eq!(picked, Some(PathBuf::from("Raw_CardDatabase_new.mtga")));
+        assert_eq!(newest_database(Vec::new()), None);
     }
 
     #[test]
