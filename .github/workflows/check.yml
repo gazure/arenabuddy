@@ -24,6 +24,9 @@ jobs:
           args: --all -- --check
   check:
     runs-on: ubuntu-latest
+    env:
+      # postgresql_embedded's build script queries the GitHub API; authenticate to avoid rate limits.
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
     services:
       postgres:
