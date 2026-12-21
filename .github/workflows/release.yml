@@ -64,6 +64,9 @@ jobs:
             ${{ runner.os }}-${{ matrix.target }}-cargo-release-
 
       - name: Bundle desktop app
+        env:
+          # postgresql_embedded's build script queries the GitHub API; authenticate to avoid rate limits.
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: dx bundle --release --package arenabuddy --target ${{ matrix.target }} --package-types ${{ matrix.package_type }}
 
       - name: Extract version from tag

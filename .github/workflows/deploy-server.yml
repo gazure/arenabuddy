@@ -40,6 +40,8 @@ jobs:
           context: .
           file: server/Dockerfile
           push: true
+          secrets: |
+            github_token=${{ secrets.GITHUB_TOKEN }}
           tags: |
             ${{ steps.login-ecr.outputs.registry }}/arenabuddy-server:latest
             ${{ steps.login-ecr.outputs.registry }}/arenabuddy-server:${{ github.sha }}
